@@ -1,14 +1,47 @@
-# PPO market maker vs the Cartea-Jaimungal optimum
+<div align="center">
 
-A market-making agent trained with PPO (written from scratch in PyTorch) in a simulated limit order book, checked against the exact optimal strategy for the same model.
+# Market Making with Reinforcement Learning
 
-In this environment the optimal strategy is known in closed form, so the agent can at best match it. The point of this stage is validation: show that the RL pipeline recovers the known answer before moving to settings where no closed form exists.
+**Can an agent learn the optimal market-making strategy by trial and error?**
 
-**Result:** across two training seeds, the learned policy is within about 1% of the optimal objective (1.1 and 1.6 below it on 200 paired evaluation episodes, both gaps statistically significant). It beats a constant symmetric spread by about 33.
+<img src="results/quotes_main.png" width="720" alt="The agent's buy and sell quotes against the theoretical optimum, for different inventories">
 
-![Learned quotes vs Cartea-Jaimungal](results/quotes_vs_cj.png)
+</div>
 
-## The model
+A market maker constantly offers to buy and to sell, and earns the gap between the two prices. The risk is inventory: if it buys more than it sells, it's left holding a position that can lose money. So it has to keep adjusting its quotes, for example by selling more cheaply when it holds too much.
+
+I trained an agent to do this with PPO, written from scratch in PyTorch, in a simulated market where **the best possible strategy is already known** (Cartea-Jaimungal). That gives an exact answer to check it against. The agent never sees the solution.
+
+## Results
+
+| Strategy | Score* | Profit | Average inventory held |
+|---|:---:|:---:|:---:|
+| Theoretical optimum | **138.6** | 143.0 | 1.6 |
+| **PPO agent** | **137.4** | 143.6 | 1.8 |
+| Constant spread | **104.1** | 146.2 | 4.5 |
+
+<sub>*Score = profit minus penalties for holding inventory, which is what every strategy is judged on. Averages over 200 simulated episodes, with every strategy facing the same prices and random draws.</sub>
+
+- **Within about 1% of the optimum**, in both training runs (1.1 and 1.6 points below). The gap is small but statistically significant.
+- **About 33 points better than a constant spread.** The constant spread makes slightly more raw profit, but only by holding far more inventory.
+- **The agent learned to control its risk.** In the chart, the more it holds, the further away it moves its buy quote and the closer it moves its sell quote, as the theory says it should.
+
+**Where the remaining gap comes from:** the agent quotes slightly wider than optimal (fewer fills) and skews too little at large inventories (see the error heatmap under More charts). Inventory of |q| ≥ 6 is rare under a good policy, so the agent gets little training data there. Weighted by the inventories it actually visits, its worse quote is off by about 0.26 on average, and by less than 0.5 about 94% of the time.
+
+## What went wrong
+
+The first version learned almost nothing useful. Fixing it involved:
+
+- **Penalty too small.** With $\phi = 0.01$, the optimal strategy beat a constant spread by about 2 per episode against about 19 of noise. The skew was unlearnable and invisible.
+- **Action range too narrow.** Offsets were capped at 2, but the optimal quote is above 2 even at zero inventory.
+- **Discounting.** $\gamma = 0.99$ gives an effective horizon of about 1 time unit out of 10, so the agent undercounted inventory costs and never saw the terminal penalty.
+- **Noisy rewards.** Realised fills dominated the reward variance. Switching to the expected-reward mode fixed this.
+- **Noisy model selection.** Choosing the best checkpoint on 10 episodes picked lucky ones: a checkpoint scored 139 on its selection seeds and 125 on fresh ones.
+
+## Technical details
+
+<details>
+<summary><b>Market model</b></summary>
 
 - **Mid price:** arithmetic Brownian motion, $dS_t = \sigma\, dW_t$, with $\sigma = 0.5$.
 - **Quotes:** each step the agent posts a bid at $S - \delta^b$ and an ask at $S + \delta^a$.
@@ -22,7 +55,10 @@ where $X$ is cash and $q$ is inventory. The running penalty $\phi$ expresses ave
 
 This is the Cartea-Jaimungal formulation (risk-neutral wealth plus inventory penalties), not the exponential-utility model of Avellaneda-Stoikov.
 
-## The benchmark (`cj.py`)
+</details>
+
+<details>
+<summary><b>The theoretical optimum</b></summary>
 
 With exponential fill intensities, the value function is $X + qS + h(t, q)$, and $h = \frac{1}{\kappa}\log\omega$ where $\omega$ solves a *linear* system of ODEs in time-to-go $\tau = T - t$:
 
@@ -36,7 +72,10 @@ $$\delta^b = \tfrac{1}{\kappa} - \big(h(q+1) - h(q)\big), \qquad \delta^a = \tfr
 
 **Sanity check:** the closed-form value from $q = 0$ is 138.72. Running the CJ policy in the simulator gives 138.56 ± 2.43 over 200 episodes.
 
-## The agent (`Agent.py`)
+</details>
+
+<details>
+<summary><b>Agent and PPO settings</b></summary>
 
 - **Observation:** (inventory / 10, fraction of time remaining). Nothing else is relevant in this model, so cash and price level are left out.
 - **Action:** two values in $[-1, 1]$, mapped linearly to $\delta^b, \delta^a \in [0, 6]$. The upper bound sits well above the largest optimal quote the agent ever needs.
@@ -44,7 +83,10 @@ $$\delta^b = \tfrac{1}{\kappa} - \big(h(q+1) - h(q)\big), \qquad \delta^a = \tfr
 - **PPO:** clip 0.2, GAE $\lambda = 0.95$, $\gamma = 1$ (the objective is undiscounted over a finite horizon, and time remaining is observed). 2048 steps per iteration, 2 epochs of minibatch 64, learning rate 3e-4 with linear decay, rewards scaled by 0.01.
 - **Model selection:** every 25 iterations the deterministic policy is scored on 100 fixed seeds, and the best checkpoint is kept.
 
-### Reward modes (`Trading_env.py`)
+</details>
+
+<details>
+<summary><b>Reward modes</b></summary>
 
 All three modes have the same expected return in this model:
 
@@ -56,7 +98,10 @@ All three modes have the same expected return in this model:
 
 The results use `expected`. With `spread`, the agent was still about 13 behind CJ after 300 iterations; with `expected`, it was within about 2. Both shortcuts are only valid while the mid is a martingale independent of order flow. With adverse selection, $q\,\Delta S$ carries signal and `mtm` is required.
 
-## Evaluation (`Eval.py`)
+</details>
+
+<details>
+<summary><b>Full evaluation and confidence intervals</b></summary>
 
 All policies are run on the same 200 seeds. Prices and fills use separate random streams, and every step draws the same random numbers whatever the policy does, so each policy sees the same price path and fill draws. Differences are measured per seed (common random numbers), which makes the confidence intervals much tighter than comparing two independent samples.
 
@@ -80,21 +125,22 @@ Paired differences in objective, with 95% confidence intervals:
 | Agent − CJ | −1.12 [−1.92, −0.31] | −1.56 [−2.36, −0.76] |
 | Agent − constant spread | +33.3 [+27.2, +39.5] | +32.9 [+26.7, +39.0] |
 
-**Where the gap comes from:** the agent quotes slightly wider than optimal (fewer fills) and skews too little at large inventories (see the heatmap). Inventory of |q| ≥ 6 is rare under a good policy, so the agent gets little training data there. Near the inventories it actually visits, its quotes are within about 0.3 of optimal.
+</details>
+
+<details>
+<summary><b>More charts</b></summary>
+
+**Quotes at four points in the episode**
+
+![Quotes over time](results/quotes_vs_cj.png)
+
+**Largest quote error, by inventory and time remaining**
 
 ![Quote error](results/quote_error_heatmap.png)
 
-## Things that went wrong on the way
+</details>
 
-The first version learned almost nothing useful. Fixing it involved:
-
-- **Penalty too small.** With $\phi = 0.01$, the optimal strategy beat a constant spread by about 2 per episode against about 19 of noise. The skew was unlearnable and invisible.
-- **Action range too narrow.** Offsets were capped at 2, but the optimal quote is above 2 even at zero inventory.
-- **Discounting.** $\gamma = 0.99$ gives an effective horizon of about 1 time unit out of 10, so the agent undercounted inventory costs and never saw the terminal penalty.
-- **Noisy rewards.** Realised fills dominated the reward variance. Switching to the expected-reward mode fixed this.
-- **Noisy model selection.** Choosing the best checkpoint on 10 episodes picked lucky ones: a checkpoint scored 139 on its selection seeds and 125 on fresh ones.
-
-## Usage
+## Getting started
 
 ```bash
 pip install -r requirements.txt
@@ -109,6 +155,7 @@ python Agent.py    # retrain from scratch, about 15 minutes on one CPU core
 
 - In this model the closed form is optimal by construction, so "matching it" is the best possible outcome. The interesting work is where the closed form no longer applies: order flow that predicts price moves (adverse selection), self-exciting order flow, and regime shifts the agent has to infer.
 - Fills are Bernoulli per step rather than continuous-time Poisson, and orders are unit size.
+- The reported runs were trained on the *expected* profit from each quote, which uses the simulator's known fill rates. Training only on realised trades did worse (see Reward modes).
 - Results are from two training seeds; more seeds would give a better picture of run-to-run variation.
 
 ## References
